@@ -129,6 +129,9 @@ TR_RULES = [(re.compile(a), b) for a, b in (
     (r"^Downscaling: (\d+)%", r"Küçültülüyor: %\1"),
     (r"^Downscaling\.\.\.", "Küçültülüyor..."),
     (r"^Analyzing\.\.\.", "Analiz ediliyor..."),
+    (r"^Irregular timestamps: converting to a constant (\S+) fps first\.\.\.",
+     r"Zaman damgaları düzensiz: önce sabit \1 fps'ye çevriliyor..."),
+    (r"^Converting to constant frame rate\.\.\.", "Sabit kare hızına çevriliyor..."),
     (r"^Splitting (\S+)", r"Bölünüyor \1"),
     (r"^Merging (\S+)", r"Birleştiriliyor \1"),
     (r"^Merging\.\.\.", "Birleştiriliyor..."),
@@ -322,6 +325,57 @@ def use_folder(worker, folder):
     return worker
 
 
+# ------------------------------------------------------------------ irregular timestamps
+def constant_rate_needed(path):
+    """None if frame N sits at N/fps (safe to split). Otherwise the frame rate to convert to.
+    Joined or phone videos often fail this, and splitting them would skip and repeat frames."""
+    p = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time",
+                        "-of", "csv=p=0", path], capture_output=True, text=True, creationflags=NOWIN)
+    times = []
+    for line in p.stdout.split():
+        try:
+            times.append(float(line.strip(",")))
+        except ValueError:
+            pass
+    times.sort()
+    if len(times) < 3:
+        return None
+    avg = (times[-1] - times[0]) / (len(times) - 1)
+    if max(abs(t - times[0] - i * avg) for i, t in enumerate(times)) <= 0.25 * avg:
+        return None
+    steps = sorted(b - a for a, b in zip(times, times[1:]) if b - a > 0.001)
+    # the shortest frame duration that is really used (at least 5 % of the frames); the small
+    # absolute tolerance covers formats that round timestamps to whole milliseconds
+    def around(d):
+        return [x for x in steps if abs(x - d) <= max(0.01 * d, 0.0011)]
+    near = around(next(d for d in steps if len(around(d)) >= 0.05 * len(steps)))
+    fps = len(near) / sum(near)
+    for std in (24000 / 1001, 24, 25, 30000 / 1001, 30, 48, 50, 60000 / 1001, 60):
+        if abs(fps / std - 1) < 0.004:
+            return std
+    return round(fps, 3)
+
+
+def make_splitter_safe(q, job, worker):
+    split = worker.split
+
+    def safe_split():
+        fps = constant_rate_needed(worker.proc_video)
+        if fps:
+            q.log(job, f"Irregular timestamps: converting to a constant {fps:.3f} fps first...")
+            q.progress(job, 0, "Converting to constant frame rate...")
+            os.makedirs(worker.pre_dir, exist_ok=True)
+            out = os.path.join(worker.pre_dir, "constant_rate.mp4")
+            worker.run_cmd(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", worker.proc_video,
+                            "-map", "0:v:0", "-an", "-vf", f"fps={fps:.6f},crop=trunc(iw/2)*2:trunc(ih/2)*2",
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "8", "-pix_fmt", "yuv420p", out])
+            worker.proc_video = out
+            worker.check_stop()
+        split()
+    worker.split = safe_split
+    return worker
+
+
 # ------------------------------------------------------------------ 1) upscale
 def run_upscale(q, job, host):
     p = job["params"]
@@ -334,7 +388,8 @@ def run_upscale(q, job, host):
                    pre_fps=p["pre_fps"])
     sink = Sink(q, job)
     worker = relayvsr.Worker(cfg, need_file(p["video"]), sink, q.stop_evt)
-    use_folder(worker, work_folder(p["video"], "upscale")).run()
+    use_folder(worker, work_folder(p["video"], "upscale"))
+    make_splitter_safe(q, job, worker).run()
     if q.stop_evt.is_set():                     # the original engine leaves the chunk running in ComfyUI
         chunks = getattr(worker, "state", {}).get("chunks", {})
         comfy_cancel(host, [c.get("prompt_id") for c in chunks.values() if c.get("status") == "submitted"])
