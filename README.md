@@ -1,6 +1,6 @@
 # Video Studio
 
-RelayVSR, MiniMax H3 LipSync ve SCAIL2 tek pencerede. (English below)
+RelayVSR, SeedVR2- MiniMax H3 LipSync ve SCAIL2 tek pencerede. (English below)
 
 ## Çalıştırma
 1. ComfyUI'yi açın.
