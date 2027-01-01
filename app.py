@@ -43,7 +43,8 @@ DEFAULT_SETTINGS = {
     "lang": "tr",
     "comfy_url": "http://127.0.0.1:8188",
     "upscale": {"size": "", "chunk_sec": 10, "overlap_sec": 0.5, "scene_thresh": 0.3, "pre_crf": 10,
-                "pre_preset": "slow", "pre_cas": 0.4, "pre_fps": 25, "workflow": ""},
+                "pre_preset": "slow", "pre_cas": 0.4, "pre_fps": 25, "workflow": "",
+                "seedvr2": False, "seed_scale": 1.25},
     "animate": {"fast": True, "auto_res": True, "mp": 0.4, "pad": 0, "templates": {}, "overrides": {},
                 "workflow": "", "placeholder": "[Lyrics]",
                 "nodes": {"image": "137", "audio": "200", "prompt": "138", "duration": "132", "seed": "129",
@@ -140,6 +141,9 @@ TR_RULES = [(re.compile(a), b) for a, b in (
     (r"about (.+) left", r"yaklaşık \1 kaldı"),
     (r"^Previous job found, resuming\.", "Önceki iş bulundu, kaldığı yerden devam ediliyor."),
     (r"^(\d+) chunks in total\.", r"Toplam \1 parça."),
+    (r"^Stage (\S+): SeedVR2 \(scale (\S+)\)", r"Aşama \1: SeedVR2 (ölçek \2)"),
+    (r"^Stage (\S+): RelayVSR", r"Aşama \1: RelayVSR"),
+    (r"^SeedVR2 scale changed.*", "SeedVR2 ölçeği değişti, tüm parçalar yeniden yükseltilecek."),
     (r"^\[(\S+)\] Sending (\S+)\.\.\.", r"[\1] \2 gönderiliyor..."),
     (r"^\[(\S+)\] (\S+) done\.", r"[\1] \2 bitti."),
     (r"^DONE: ", "BİTTİ: "),
@@ -189,14 +193,25 @@ class Queue:
         for j in self.jobs:
             if j["status"] == "running":
                 j["status"] = "stopped"
+                self.end_clock(j, j.get("seen"))
         self.paused = any(j["status"] == "waiting" for j in self.jobs)   # never start the GPU by surprise
         self.stop_evt = threading.Event()
         self.secrets = {}                       # API keys: memory only
         self.last_type = None
         self.saved_at = 0
 
+    @staticmethod
+    def end_clock(job, now=None):
+        """Add the run that just ended to the job's total working time."""
+        started = job.pop("started", None)
+        if started and now:
+            job["elapsed"] = job.get("elapsed", 0) + max(0, now - started)
+
     def save(self, force=True):
         with self.lock:
+            for j in self.jobs:
+                if j["status"] == "running":
+                    j["seen"] = time.time()      # counts the time if the window is closed mid-job
             if force or time.time() - self.saved_at > 3:
                 write_json(DATA / "jobs.json", self.jobs)
                 self.saved_at = time.time()
@@ -242,7 +257,7 @@ class Queue:
         with self.lock:
             if job["status"] != "waiting" or job not in self.jobs:
                 return
-            job.update(status="running", text="", progress=0)
+            job.update(status="running", text="", progress=0, started=time.time())
             self.stop_evt.clear()
             self.save()
         host = settings()["comfy_url"].rstrip("/")
@@ -266,6 +281,7 @@ class Queue:
             if self.stop_evt.is_set() and status != "done":
                 status = "stopped"
             job["status"] = status
+            self.end_clock(job, time.time())
             if status == "done":
                 job["progress"] = 1
             elif status == "error" and not job["text"].startswith("@"):
@@ -377,6 +393,16 @@ def make_splitter_safe(q, job, worker):
 
 
 # ------------------------------------------------------------------ 1) upscale
+def seed_scale(p):
+    try:
+        v = float(p.get("seed_scale", 1.25))
+    except (TypeError, ValueError):
+        raise UserError("err_scale")
+    if not 0.1 <= v <= 4:
+        raise UserError("err_scale")
+    return v
+
+
 def run_upscale(q, job, host):
     p = job["params"]
     cfg = dict(relayvsr.DEFAULTS)
@@ -386,13 +412,19 @@ def run_upscale(q, job, host):
         w, h = (int(x) for x in p["size"].split("x"))
         cfg.update(pre_w=w, pre_h=h, pre_crf=p["pre_crf"], pre_preset=p["pre_preset"], pre_cas=p["pre_cas"],
                    pre_fps=p["pre_fps"])
+    folder = work_folder(p["video"], "upscale")
+    if p.get("seedvr2"):
+        cfg.update(seed_workflow=workflow_path("seedvr2"), seed_scale=seed_scale(p))
+        folder = os.path.join(os.path.dirname(p["video"]), f"{Path(p['video']).stem}_seedvr2_work")
     sink = Sink(q, job)
     worker = relayvsr.Worker(cfg, need_file(p["video"]), sink, q.stop_evt)
-    use_folder(worker, work_folder(p["video"], "upscale"))
+    use_folder(worker, folder)
     make_splitter_safe(q, job, worker).run()
     if q.stop_evt.is_set():                     # the original engine leaves the chunk running in ComfyUI
         chunks = getattr(worker, "state", {}).get("chunks", {})
-        comfy_cancel(host, [c.get("prompt_id") for c in chunks.values() if c.get("status") == "submitted"])
+        comfy_cancel(host, [c.get(pid) for c in chunks.values()
+                            for st, pid in (("status", "prompt_id"), ("seed_status", "seed_prompt_id"))
+                            if c.get(st) == "submitted"])
         raise Stopped()
     if sink.ok:
         job["outputs"] = [worker.final]
@@ -776,8 +808,12 @@ def api_add():
         for v in videos:
             need_file(v)
         load_workflow("upscale", p["workflow"])
+        tag = ""
+        if p.get("seedvr2"):
+            load_workflow("seedvr2")
+            tag = f"  (SeedVR2 {seed_scale(p):g}x)"
         for v in videos:
-            Q.add("upscale", os.path.basename(v), {**p, "video": v})
+            Q.add("upscale", os.path.basename(v) + tag, {**p, "video": v})
     elif kind == "animate":
         if not p["photos"]:
             raise UserError("err_nophoto")
@@ -813,6 +849,7 @@ def api_add():
 def api_jobs():
     with Q.lock:
         jobs = [{**{k: j[k] for k in ("id", "type", "title", "status", "progress", "text")},
+                 "elapsed": j.get("elapsed", 0), "started": j.get("started"),
                  "log": j["log"][-40:],
                  "outputs": [{"path": o, "name": os.path.basename(o), "url": serve_url(o)}
                              for o in j["outputs"] if os.path.isfile(o)]}

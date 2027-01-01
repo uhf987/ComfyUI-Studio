@@ -16,6 +16,12 @@ RelayVSR, MiniMax H3 LipSync ve SCAIL2 tek pencerede. (English below)
 - Karakter değiştirmede önce **Kısa deneme** yapın; tam üretim denenmiş parçaları tekrar üretmez.
 - Dil: Ayarlar > Dil.
 
+## SeedVR2 ile yükseltme
+- **Kaliteyi yükselt** ekranında **SeedVR2 kullan**'ı işaretleyin; ölçek 1.25 ile başlar, değiştirebilirsiniz.
+- Tüm parçalar önce SeedVR2'den, sonra RelayVSR'den geçer ve en son birleştirilir. Toplam büyütme: ölçek × 4.
+- İş akışı: `workflows/seedvr2.json`. ComfyUI'de `seedvr2_3b_int8_convrot.safetensors` ve `seedvr2_ema_vae_fp16.safetensors` yüklü olmalı.
+- Çıktı `<video>_seedvr2_upscaled.mp4`, çalışma klasörü `<video>_seedvr2_work`.
+
 ## Eski programlardan farklar
 - Eski programların ayarları (düzenlediğiniz şablonlar, düğüm ID'leri) aktarılmaz.
 - Aynı videoda iki araç kullanılırsa çalışma klasörleri ayrılır (`_upscale_work`, `_swap_work`).

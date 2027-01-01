@@ -1,4 +1,4 @@
-# Engine taken unchanged from the original project; only the Tkinter window was removed.
+# Engine from the original project (Tkinter window removed), plus an optional SeedVR2 first stage.
 """
 RelayVSR Batch Upscaler - a small GUI around ComfyUI
 
@@ -74,6 +74,9 @@ DEFAULTS = {
     "pre_preset": "slow",
     "pre_cas": 0.4,      # sharpening (0 = off)
     "pre_fps": 25,       # 0 = keep the source frame rate
+    # optional first stage: SeedVR2 on every chunk, then RelayVSR on its result
+    "seed_workflow": "",  # empty = off
+    "seed_scale": 1.25,
 }
 
 STATE_VERSION = 2
@@ -119,7 +122,11 @@ class Worker:
         self.proc_video = video   # the file that is actually split (original or downscaled copy)
         self.comfy = cfg["comfy_url"].rstrip("/")
         self.durations = []
-        self.save_ids = set()
+        self.seed_dir = os.path.join(self.work, "seedvr2")
+        self.seed_scale = float(cfg["seed_scale"]) if cfg.get("seed_workflow") else None
+        if self.seed_scale:       # keep the plain result, so the two can be compared
+            self.final = os.path.join(vdir, f"{self.stem}_seedvr2_upscaled.mp4")
+        self.stage = None
 
     # ---------- helpers ----------
     def log(self, m):
@@ -166,7 +173,10 @@ class Worker:
                 raise RuntimeError(f"'{os.path.basename(self.work)}' was created by an older version "
                                    "(no overlap support). Delete that folder and start again.")
             self.log("Previous job found, resuming.")
-            any_done = any(c["status"] == "done" for c in self.state["chunks"].values())
+            if self.state.get("seed") != self.seed_scale:
+                self._reset_results()
+            any_done = any("done" in (c["status"], c.get("seed_status"))
+                           for c in self.state["chunks"].values())
             changed = (self.state.get("chunk_sec") != self.cfg["chunk_sec"]
                        or self.state.get("overlap_sec") != self.cfg["overlap_sec"]
                        or self.state.get("scene_thresh") != self.cfg["scene_thresh"]
@@ -184,9 +194,11 @@ class Worker:
             self.state = self._new_state()
             self.save_state()
 
-        with open(self.cfg["workflow"], encoding="utf-8") as f:
-            self.wf_template = json.load(f)
-        self.validate_workflow()
+        relay = self._load_stage(self.cfg["workflow"])
+        seed = self._load_stage(self.cfg["seed_workflow"]) if self.seed_scale else None
+        if seed and not any(n.get("class_type") == "ResizeImageMaskNode"
+                            and "resize_type.multiplier" in n.get("inputs", {}) for n in seed["wf"].values()):
+            raise RuntimeError("The SeedVR2 workflow has no 'scale by multiplier' resize node.")
 
         # 0) optional: downscale the source first
         self.pre = self.state.get("pre")
@@ -203,15 +215,23 @@ class Worker:
         total = len(names)
         self.log(f"{total} chunks in total.")
 
-        # 2) process chunks
-        for i, name in enumerate(names):
-            self.check_stop()
-            c = self.state["chunks"][name]
-            out_file = os.path.join(self.out_dir, name)
-            # v == 2 marks a verified download
-            if c["status"] == "done" and c.get("v") == 2 and os.path.exists(out_file):
-                continue
-            self.process_chunk(name, i, total)
+        # 2) process chunks. With SeedVR2, all chunks go through it first, so the two models
+        #    are not swapped in GPU memory for every chunk.
+        relay.update(src=self.parts_dir, out=self.out_dir, status="status", pid="prompt_id", ver="v",
+                     prefix="RelayVSR", label="", base=0.0, span=0.95)
+        if seed:
+            os.makedirs(self.seed_dir, exist_ok=True)
+            seed.update(src=self.parts_dir, out=self.seed_dir, status="seed_status", pid="seed_prompt_id",
+                        ver="seed_v", prefix="SeedVR2", label="SeedVR2 (1/2)  ", base=0.0, span=0.475)
+            relay.update(src=self.seed_dir, label="RelayVSR (2/2)  ", base=0.475, span=0.475)
+            todo = [(i, n) for i, n in enumerate(names)
+                    if not self._is_done(n, relay) and not self._is_done(n, seed)]
+            if todo:
+                self.log(f"Stage 1/2: SeedVR2 (scale x{self.seed_scale:g})")
+                self._run_stage(seed, todo, total)
+                self._free_memory()
+            self.log("Stage 2/2: RelayVSR")
+        self._run_stage(relay, [(i, n) for i, n in enumerate(names) if not self._is_done(n, relay)], total)
 
         # 3) merge
         self.check_stop()
@@ -220,8 +240,47 @@ class Worker:
         self.log(f"DONE: {self.final}")
         self.q.put(("done", True))
 
+    # ---------- stages ----------
+    def _load_stage(self, path):
+        with open(path, encoding="utf-8") as f:
+            wf = json.load(f)
+        return {"wf": wf, "save_ids": self.validate_workflow(wf)}
+
+    def _is_done(self, name, stage):
+        c = self.state["chunks"][name]
+        # version 2 marks a verified download
+        return (c.get(stage["status"]) == "done" and c.get(stage["ver"]) == 2
+                and os.path.exists(os.path.join(stage["out"], name)))
+
+    def _run_stage(self, stage, todo, total):
+        self.stage, self.durations = stage, []
+        for i, name in todo:
+            self.check_stop()
+            self.process_chunk(name, i, total)
+
+    def _free_memory(self):
+        """Ask ComfyUI to unload SeedVR2 before RelayVSR is loaded."""
+        try:
+            requests.post(f"{self.comfy}/free", json={"unload_models": True, "free_memory": True}, timeout=10)
+        except requests.RequestException:
+            pass
+
+    def _reset_results(self):
+        """The SeedVR2 scale changed: the split chunks stay, everything made from them is redone."""
+        self.log("SeedVR2 scale changed, upscaling all chunks again.")
+        for c in self.state["chunks"].values():
+            for k in ("v", "seed_status", "seed_prompt_id", "seed_v"):
+                c.pop(k, None)
+            c["status"], c["prompt_id"] = "pending", None
+        for d in (self.seed_dir, self.out_dir):
+            shutil.rmtree(d, ignore_errors=True)
+            os.makedirs(d, exist_ok=True)
+        self.state["seed"] = self.seed_scale
+        self.state["merged"] = False
+        self.save_state()
+
     def _new_state(self):
-        return {"version": STATE_VERSION, "video": self.video,
+        return {"version": STATE_VERSION, "video": self.video, "seed": self.seed_scale,
                 "chunk_sec": self.cfg["chunk_sec"], "overlap_sec": self.cfg["overlap_sec"],
                 "scene_thresh": self.cfg["scene_thresh"],
                 "pre": self._pre_cfg(), "pre_done": False,
@@ -479,22 +538,25 @@ class Worker:
         self.log(f"Created {len(chunks)} chunks: {self.parts_dir}")
 
     # ---------- ComfyUI ----------
-    def validate_workflow(self):
-        wf = self.wf_template
+    def validate_workflow(self, wf):
+        """Returns the ids of the SaveVideo nodes."""
         if "nodes" in wf and "links" in wf:
             raise RuntimeError("This workflow is in UI format. In ComfyUI use "
                                "'Export (API)' to save it in API format.")
-        self.save_ids = {k for k, v in wf.items()
+        save_ids = {k for k, v in wf.items()
                          if isinstance(v, dict) and v.get("class_type") == "SaveVideo"}
         has_load = any(isinstance(v, dict) and v.get("class_type") == "LoadVideo" for v in wf.values())
-        if not has_load or not self.save_ids:
+        if not has_load or not save_ids:
             raise RuntimeError("The workflow must contain a LoadVideo and a SaveVideo node.")
+        return save_ids
 
     def upload_chunk(self, name):
         """Send the chunk to ComfyUI's input folder through its API.
         Returns the value to use in the LoadVideo node."""
-        src = os.path.join(self.parts_dir, name)
+        src = os.path.join(self.stage["src"], name)
         sub = f"videos/{self.key}"
+        if self.seed_scale:                      # parts and SeedVR2 results share their file names
+            sub += "_seedvr2_in" if self.stage["src"] == self.seed_dir else "_parts"
         with open(src, "rb") as fh:
             r = requests.post(f"{self.comfy}/upload/image",
                               files={"image": (name, fh, "video/mp4")},
@@ -509,7 +571,7 @@ class Worker:
 
     def submit(self, name):
         file_value = self.upload_chunk(name)
-        wf = copy.deepcopy(self.wf_template)
+        wf = copy.deepcopy(self.stage["wf"])
         stem = os.path.splitext(name)[0]
         for node in wf.values():
             if not isinstance(node, dict):
@@ -517,7 +579,10 @@ class Worker:
             if node.get("class_type") == "LoadVideo":
                 node["inputs"]["file"] = file_value
             elif node.get("class_type") == "SaveVideo":
-                node["inputs"]["filename_prefix"] = f"video/RelayVSR_{self.key}_{stem}"
+                node["inputs"]["filename_prefix"] = f"video/{self.stage['prefix']}_{self.key}_{stem}"
+            elif node.get("class_type") == "ResizeImageMaskNode" and self.seed_scale \
+                    and self.stage["prefix"] == "SeedVR2":
+                node["inputs"]["resize_type.multiplier"] = self.seed_scale
         r = requests.post(f"{self.comfy}/prompt", json={"prompt": wf}, timeout=30)
         if r.status_code != 200:
             raise RuntimeError(f"ComfyUI rejected the request ({r.status_code}): {r.text[:500]}")
@@ -561,7 +626,7 @@ class Worker:
         if not cands:
             raise RuntimeError("No saved video found in the ComfyUI output.")
         # prefer the SaveVideo node
-        cands.sort(key=lambda x: 0 if x[0] in self.save_ids else 1)
+        cands.sort(key=lambda x: 0 if x[0] in self.stage["save_ids"] else 1)
         f = cands[0][1]
         params = {"filename": f["filename"], "subfolder": f.get("subfolder", ""),
                   "type": f.get("type", "output")}
@@ -576,7 +641,8 @@ class Worker:
 
     def process_chunk(self, name, idx, total):
         c = self.state["chunks"][name]
-        pid = c.get("prompt_id")
+        st_key, pid_key, stage = self.stage["status"], self.stage["pid"], self.stage
+        pid = c.get(pid_key)
         t0 = time.time()
         no_conn = "Cannot connect to ComfyUI. Is it running?"
 
@@ -594,7 +660,7 @@ class Worker:
                 pid = self.submit(name)
             except requests.RequestException:
                 raise RuntimeError(no_conn)
-            c["status"], c["prompt_id"] = "submitted", pid
+            c[st_key], c[pid_key] = "submitted", pid
             self.save_state()
         else:
             self.log(f"[{idx+1}/{total}] {name} is already in ComfyUI, tracking it.")
@@ -610,10 +676,10 @@ class Worker:
             if st == "missing":
                 self.log(f"{name} was not found in the queue, sending again.")
                 pid = self.submit(name)
-                c["prompt_id"] = pid
+                c[pid_key] = pid
                 self.save_state()
             if st == "done":
-                dest = os.path.join(self.out_dir, name)
+                dest = os.path.join(stage["out"], name)
                 self.download_output(data, dest)
                 expect = c["end"] - c["start"] + c["head"]
                 got = self.probe_video(dest, count=True)["frames"]
@@ -622,8 +688,8 @@ class Worker:
                     raise RuntimeError(f"{name}: ComfyUI returned {got} frames, expected {expect}. "
                                        "Overlap blending needs identical frame counts; "
                                        "try a different chunk/overlap length.")
-                c["status"] = "done"
-                c["v"] = 2
+                c[st_key] = "done"
+                c[stage["ver"]] = 2
                 self.save_state()
                 self.durations.append(time.time() - t0)
                 break
@@ -633,15 +699,15 @@ class Worker:
                 avg = sum(self.durations) / len(self.durations)
                 frac_in = min(0.95, (time.time() - t0) / avg)
             frac = (idx + frac_in) / total
-            self.progress(frac * 0.95, self._eta_text(idx, total, frac_in))
+            self.progress(stage["base"] + frac * stage["span"], self._eta_text(idx, total, frac_in))
             time.sleep(2)
 
-        self.progress((idx + 1) / total * 0.95, self._eta_text(idx + 1, total, 0))
+        self.progress(stage["base"] + (idx + 1) / total * stage["span"], self._eta_text(idx + 1, total, 0))
         self.log(f"[{idx+1}/{total}] {name} done.")
 
     def _eta_text(self, done, total, frac_in):
-        pct = int((done + frac_in) / total * 95)
-        txt = f"{pct}%  ({done}/{total} chunks)"
+        pct = int((self.stage["base"] + (done + frac_in) / total * self.stage["span"]) * 100)
+        txt = f"{self.stage['label']}{pct}%  ({done}/{total} chunks)"
         if self.durations:
             avg = sum(self.durations) / len(self.durations)
             remain = max(0, (total - done - frac_in) * avg)

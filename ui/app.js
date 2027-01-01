@@ -18,7 +18,12 @@ const TXT = {
   click_drop: ['tıkla veya sürükle', 'click or drop'], remove: ['Sil', 'Remove'], browse: ['Gözat', 'Browse'],
   size: ['Yükseltmeden önce', 'Before upscaling'],
   size_none: ['Olduğu gibi yükselt', 'Upscale as it is'],
-  size_hint: ['Video büyükse ve ekran kartı belleği yetmiyorsa küçültmeyi seç.', 'Choose a smaller size if the video is large and the GPU runs out of memory.'],
+  size_hint: ['Video büyükse ve ekran kartı belleği yetmiyorsa küçük bir boyut seç. Videonun oranıyla aynı oranı seç, yoksa görüntü esner.', 'Choose a small size if the video is large and the GPU runs out of memory. Pick the same aspect ratio as the video, or the picture gets stretched.'],
+  seedvr2: ['SeedVR2 kullan', 'Use SeedVR2'], seed_scale: ['SeedVR2 ölçeği (scale multiplier)', 'SeedVR2 scale multiplier'],
+  seed_hint: ['Parçalar önce SeedVR2, sonra RelayVSR (4x) ile yükseltilir. Toplam büyütme: {total}x.', 'Chunks are upscaled with SeedVR2 first, then RelayVSR (4x). Total: {total}x.'],
+  seed_out: ['Seçili boyutla çıktı yaklaşık {w}×{h} olur.', 'With the selected size the output is about {w}×{h}.'],
+  elapsed: ['Geçen süre', 'Elapsed'], total_time: ['Süre', 'Time'],
+  err_scale: ['SeedVR2 ölçeği 0.1 ile 4 arasında olmalı.', 'The SeedVR2 scale must be between 0.1 and 4.'],
   chunk_sec: ['Parça uzunluğu (sn)', 'Chunk length (s)'], overlap_sec: ['Bindirme (sn)', 'Overlap (s)'],
   scene_thresh: ['Sahne kesmesi eşiği (0 = kapalı)', 'Scene cut threshold (0 = off)'],
   pre_crf: ['Küçültme kalitesi (CRF)', 'Downscale quality (CRF)'], pre_preset: ['Küçültme preset', 'Downscale preset'],
@@ -115,8 +120,10 @@ function input(path, label, type = 'text', hint = '') {
     (hint ? `<div class="hint">${esc(hint)}</div>` : '');
 }
 function select(path, label, opts) {
-  return `<label class="f">${esc(label)}<select data-s="${path}">${opts.map(([v, n]) =>
-    `<option value="${esc(v)}" ${String(get(path)) === String(v) ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></label>`;
+  const option = ([v, n]) => Array.isArray(n)       // [group name, [options]]
+    ? `<optgroup label="${esc(v)}">${n.map(option).join('')}</optgroup>`
+    : `<option value="${esc(v)}" ${String(get(path)) === String(v) ? 'selected' : ''}>${esc(n)}</option>`;
+  return `<label class="f">${esc(label)}<select data-s="${path}">${opts.map(option).join('')}</select></label>`;
 }
 const check = (path, label) => `<label class="check"><input type="checkbox" data-s="${path}" ${get(path) ? 'checked' : ''}>${esc(label)}</label>`;
 const details = (key, title, body) => `<details data-d="${key}" ${open[key] ? 'open' : ''}><summary>${esc(title)}</summary>${body}</details>`;
@@ -125,13 +132,38 @@ const footer = buttons => `<div class="actions"><span id="msg" aria-live="polite
 const head = k => `<h1>${esc(t(k))}</h1><p class="sub">${esc(t('s_' + k))}</p>`;
 const wfInput = k => `<div class="row"><div class="grow">${input(k + '.workflow', t('workflow'))}</div><button class="btn small" data-act="wf" data-k="${k}">${esc(t('browse'))}</button></div>`;
 
+// "before upscaling" sizes, up to 1080p
+const SIZES = {
+  '16:9': ['426x240', '640x360', '854x480', '960x540', '1024x576', '1280x720', '1366x768', '1600x900', '1920x1080'],
+  '4:3': ['320x240', '480x360', '512x384', '640x480', '736x552', '768x576', '800x600', '960x720', '1024x768',
+    '1152x864', '1280x960', '1440x1080'],
+};
+const sizeOptions = () => [['', t('size_none')], ...Object.entries(SIZES).map(([ratio, list]) =>
+  [ratio, list.map(v => [v, `${v.replace('x', '×')} (${ratio})`])])];
+function seedInfo() {
+  const k = Number(S.upscale.seed_scale) || 0;
+  let s = t('seed_hint', {total: +(k * 4).toFixed(2)});
+  if (S.upscale.size && k) {
+    const [w, h] = S.upscale.size.split('x').map(n => Math.round(n * k * 4));
+    s += ' ' + t('seed_out', {w, h});
+  }
+  return s;
+}
+function clock(j) {
+  const s = Math.floor(j.elapsed + (j.started ? Math.max(0, Date.now() / 1000 - j.started) : 0));
+  const p = n => String(n).padStart(2, '0');
+  return s || j.started ? `⏱ ${t(j.started ? 'elapsed' : 'total_time')}: ${p(Math.floor(s / 3600))}:${p(Math.floor(s / 60) % 60)}:${p(s % 60)}` : '';
+}
+
 // ------------------------------------------------------------ views
 const VIEWS = {
   upscale() {
     return head('upscale') +
       drop('videos', t('pick_videos'), form.videos.map(f => f.name).join(', ')) +
-      select('upscale.size', t('size'), [['', t('size_none')], ['854x480', '854×480 (16:9)'], ['736x552', '736×552 (4:3)'],
-        ['640x480', '640×480 (4:3)'], ['768x576', '768×576 (4:3)']]) + `<div class="hint">${esc(t('size_hint'))}</div>` +
+      select('upscale.size', t('size'), sizeOptions()) + `<div class="hint">${esc(t('size_hint'))}</div>` +
+      check('upscale.seedvr2', t('seedvr2')) +
+      (S.upscale.seedvr2 ? input('upscale.seed_scale', t('seed_scale'), 'number') +
+        `<div class="hint" id="seedinfo">${esc(seedInfo())}</div>` : '') +
       details('up', t('advanced'), `<div class="cols">${['chunk_sec', 'overlap_sec', 'scene_thresh', 'pre_crf', 'pre_cas', 'pre_fps']
         .map(k => `<div>${input('upscale.' + k, t(k), 'number')}</div>`).join('')}<div>${input('upscale.pre_preset', t('pre_preset'))}</div></div>${wfInput('upscale')}`) +
       footer(`<button class="btn main" data-act="add">${esc(t('add'))}</button>`);
@@ -206,6 +238,7 @@ const VIEWS = {
     const running = jobs.some(j => j.status === 'running');
     const cards = jobs.map(j => `<div class="card"><div class="row">
         <b class="grow">${esc(j.title)}</b><span class="hint">${esc(t(j.type))}</span><span class="st-${j.status}">${esc(t(j.status))}</span></div>
+      <div class="hint" data-clock="${j.id}">${esc(clock(j))}</div>
       ${j.status === 'running' ? `<div class="bar"><i style="width:${Math.round(j.progress * 100)}%"></i></div>` : ''}
       ${j.text ? `<div class="hint">${esc(tmsg(j.text))}</div>` : ''}
       ${j.outputs.map((o, i) => `<video controls preload="metadata" src="${o.url}"></video><div class="row"><span class="hint grow">${esc(o.path)}</span>
@@ -340,6 +373,7 @@ document.addEventListener('input', e => {
     set(d.s, e.target.type === 'number' && e.target.value !== '' ? Number(e.target.value) : e.target.value);
   if (e.target.id === 'tpl') set('animate.templates.' + (S.animate.tplMode || 'sing'), e.target.value);
   if (e.target.id === 'vlmkey') vlmKey = e.target.value;
+  if (d.s === 'upscale.seed_scale') $('seedinfo').textContent = seedInfo();
 });
 document.addEventListener('change', e => {
   const d = e.target.dataset;
@@ -365,9 +399,16 @@ async function refresh() {
   const j = await api('/api/jobs');
   jobs = j.jobs; paused = j.paused;
   renderNav();
+  tick();
   const key = JSON.stringify(j);
   const playing = [...document.querySelectorAll('video')].some(v => !v.paused);
   if (view === 'queue' && key !== lastQueue && !playing) { lastQueue = key; render(); }
+}
+function tick() {                                  // running timers move without redrawing the page
+  for (const e of document.querySelectorAll('[data-clock]')) {
+    const j = jobs.find(x => x.id === e.dataset.clock);
+    if (j) e.textContent = clock(j);
+  }
 }
 async function ping() { try { comfyOk = (await api('/api/ping')).comfy; } catch { comfyOk = false; } renderNav(); }
 
@@ -380,4 +421,5 @@ async function ping() { try { comfyOk = (await api('/api/ping')).comfy; } catch 
   await refresh(); ping();
   setInterval(() => refresh().catch(() => {}), 1500);
   setInterval(ping, 5000);
+  setInterval(tick, 1000);
 })();
